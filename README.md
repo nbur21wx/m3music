@@ -1,6 +1,6 @@
 # M3 Music
 
-A desktop music player for macOS in Rust, built with [GPUI](https://www.gpui.rs) and styled with Material 3 Expressive.
+A desktop music player for macOS and Linux in Rust, built with [GPUI](https://www.gpui.rs) and styled with Material 3 Expressive.
 
 ## Features
 
@@ -12,9 +12,9 @@ A desktop music player for macOS in Rust, built with [GPUI](https://www.gpui.rs)
 
 ## Requirements
 
-- macOS
+- macOS or Linux (Wayland/X11, Vulkan driver)
 - [Rust](https://rustup.rs)
-- [yt-dlp](https://github.com/yt-dlp/yt-dlp) and [ffmpeg](https://ffmpeg.org) for search, streaming and downloads: `brew install yt-dlp ffmpeg`
+- [yt-dlp](https://github.com/yt-dlp/yt-dlp) and [ffmpeg](https://ffmpeg.org) for search, streaming and downloads: `brew install yt-dlp ffmpeg` (macOS) or `sudo pacman -S yt-dlp ffmpeg` (Arch)
 
 ## Run
 
@@ -34,11 +34,11 @@ Shaders are compiled at runtime, so the Xcode Metal compiler is not needed.
 | `/` | Jump to search |
 | `L` | Toggle lyrics |
 | `Esc` | Close an album or artist page |
-| `⌘O` | Open a folder |
-| `⌘Q` | Quit |
+| `⌘O` / `Ctrl+O` | Open a folder |
+| `⌘Q` / `Ctrl+Q` | Quit |
 
 ## Files
 
-- Settings: `~/Library/Application Support/m3music/settings.json`
-- Lyrics cache: `~/Library/Caches/m3music/lyrics/`
+- Settings: `~/Library/Application Support/m3music/settings.json` (Linux: `~/.config/m3music/settings.json`)
+- Lyrics cache: `~/Library/Caches/m3music/lyrics/` (Linux: `~/.cache/m3music/lyrics/`)
 - Downloads: `<music folder>/yt-dlp/`

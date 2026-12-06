@@ -2053,7 +2053,8 @@ impl Render for MusicApp {
 impl MusicApp {
     fn search_key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let ks = &e.keystroke;
-        if ks.modifiers.platform {
+        let cmd = if cfg!(target_os = "macos") { ks.modifiers.platform } else { ks.modifiers.control };
+        if cmd {
             match ks.key.as_str() {
                 "v" => {
                     if let Some(t) = cx.read_from_clipboard().and_then(|c| c.text()) {

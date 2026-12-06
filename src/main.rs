@@ -31,10 +31,8 @@ fn main() {
         .unwrap_or_else(|| PathBuf::from("."));
 
     Application::new().run(move |cx: &mut App| {
-        cx.bind_keys([
-            KeyBinding::new("cmd-o", OpenFolder, None),
-            KeyBinding::new("cmd-q", Quit, None),
-        ]);
+        let (open, quit) = if cfg!(target_os = "macos") { ("cmd-o", "cmd-q") } else { ("ctrl-o", "ctrl-q") };
+        cx.bind_keys([KeyBinding::new(open, OpenFolder, None), KeyBinding::new(quit, Quit, None)]);
         cx.on_action(|_: &Quit, cx| cx.quit());
         cx.set_menus(vec![Menu {
             name: "M3 Music".into(),
