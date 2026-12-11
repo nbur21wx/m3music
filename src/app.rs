@@ -1,14 +1,14 @@
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::f32::consts::TAU;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, Bounds, BoxShadow, ClickEvent, Context, Div, FocusHandle, FontWeight, Hsla, MouseButton,
-    KeyDownEvent, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, PathBuilder, PathPromptOptions, ScrollHandle, ScrollWheelEvent,
-    Pixels, Point, SharedString, Stateful, Window, actions, canvas, div, fill, img, point, prelude::*,
+    AnyElement, AnyView, App, Bounds, BoxShadow, ClickEvent, Context, Div, FocusHandle, FontWeight, Hsla, MouseButton,
+    KeyDownEvent, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, PathBuilder, PathPromptOptions, ScrollHandle, ScrollWheelEvent, UniformListScrollHandle,
+    Corners, Pixels, Point, Render, SharedString, Stateful, TextRun, TransformationMatrix, Window, actions, canvas, div, fill, img, point, prelude::*,
     px, size, uniform_list,
 };
 
@@ -48,6 +48,141 @@ enum Dl {
     Processing,
     Done(PathBuf),
     Failed(SharedString),
+}
+
+// Lyric word/letter effect curves, keyed by 0..1 progress through the word
+// (or letter). Lift is in ems. Tuned after Spicy Lyrics' spring renderer.
+// Spicy's ratios (0.95 → 1.04 → 1, letters 0.95 → 1.175 → 1) divided by 0.95,
+// so unsung text rests at the layout size and sung words stay ~5% bigger.
+const WORD_SCALE: [(f32, f32); 3] = [(0.0, 1.0), (0.7, 1.095), (1.0, 1.053)];
+const LETTER_SCALE: [(f32, f32); 3] = [(0.0, 1.0), (0.7, 1.237), (1.0, 1.0)];
+// Lift rests at 0 so words that aren't being sung stay perfectly still.
+const WORD_LIFT: [(f32, f32); 3] = [(0.0, 0.0), (0.9, -1.0 / 60.0), (1.0, 0.0)];
+const LETTER_LIFT: [(f32, f32); 3] = [(0.0, 0.0), (0.9, -1.0 / 56.0), (1.0, 0.0)];
+const GLOW: [(f32, f32); 4] = [(0.0, 0.0), (0.15, 1.0), (0.6, 1.0), (1.0, 0.0)];
+/// Words held at least this long (s) animate letter by letter.
+const LETTER_SPLIT: f32 = 1.0;
+const LYRIC_PX: f32 = 30.0;
+
+/// Scale, lift and glow springs for one lyric word or letter.
+struct LyricFx {
+    scale: Spr,
+    lift: Spr,
+    glow: Spr,
+}
+
+impl LyricFx {
+    fn new(letter: bool, scale: f32, lift: f32, glow: f32) -> Self {
+        Self {
+            scale: Spr::new(scale, 0.88, if letter { 0.8 } else { 0.64 }),
+            lift: Spr::new(lift, 1.45, if letter { 0.75 } else { 0.52 }),
+            glow: Spr::new(glow, 1.18, 0.56),
+        }
+    }
+
+    /// Set goals, step, and report whether still moving.
+    fn drive(&mut self, (s, l, g): (f32, f32, f32), dt: f32, reduce: bool) -> bool {
+        self.scale.g = s;
+        self.lift.g = l;
+        self.glow.g = g;
+        if reduce {
+            self.scale.snap();
+            self.lift.snap();
+        }
+        self.scale.step(dt);
+        self.lift.step(dt);
+        self.glow.step(dt);
+        !(self.scale.settled() && self.lift.settled() && self.glow.settled())
+    }
+}
+
+fn span_frac(pos: f32, a: f32, b: f32) -> f32 {
+    ((pos - a) / (b - a).max(0.05)).clamp(0.0, 1.0)
+}
+
+fn word_goals(p: f32) -> (f32, f32, f32) {
+    (curve(&WORD_SCALE, p), curve(&WORD_LIFT, p), curve(&GLOW, p))
+}
+
+/// A letter follows its own timing; its glow runs from its start to the
+/// word's end, so it fades slowly behind the singing.
+fn letter_goals(w: &lyrics::Word, c: usize, pos: f32) -> (f32, f32, f32) {
+    let (a, b) = w.char_span(c);
+    let own = span_frac(pos, a, b);
+    (curve(&LETTER_SCALE, own), curve(&LETTER_LIFT, own), curve(&GLOW, span_frac(pos, a, w.end)).min(1.0))
+}
+
+/// Spring-smoothed scrolling for a list. GPUI applies wheel input straight to
+/// the scroll offset and then re-renders; each frame (before layout) we take
+/// that jump as a new target, put the list back where it was shown, and glide.
+struct SmoothScroll {
+    handle: ScrollHandle,
+    spring: Spring,
+    /// Offset we last displayed.
+    shown: f32,
+}
+
+impl SmoothScroll {
+    fn new(handle: ScrollHandle) -> Self {
+        Self { handle, spring: Spring::scroll(0.0), shown: 0.0 }
+    }
+
+    /// Jump to the top with no animation (e.g. a different page opened).
+    fn reset(&mut self) {
+        self.spring = Spring::scroll(0.0);
+        self.shown = 0.0;
+        self.handle.set_offset(point(px(0.), px(0.)));
+    }
+
+    /// Returns true while still gliding.
+    fn step(&mut self, dt: f32, reduce: bool) -> bool {
+        let off = self.handle.offset();
+        let delta = f32::from(off.y) - self.shown;
+        if delta.abs() > 0.01 {
+            self.spring.target += delta;
+        }
+        let max = f32::from(self.handle.max_offset().height).max(0.0);
+        self.spring.target = self.spring.target.clamp(-max, 0.0);
+        if reduce || self.spring.settled() && delta.abs() <= 0.01 {
+            self.spring.value = self.spring.target;
+        }
+        self.spring.step(dt);
+        self.shown = self.spring.value.clamp(-max, 0.0);
+        if (f32::from(off.y) - self.shown).abs() > 0.01 {
+            self.handle.set_offset(point(off.x, px(self.shown)));
+        }
+        !self.spring.settled()
+    }
+}
+
+// Index into `MusicApp::scrollers`.
+// 0 is the songs list (its handle lives inside `songs_scroll`).
+const SCROLL_ALBUMS: usize = 1;
+const SCROLL_ARTISTS: usize = 2;
+const SCROLL_RESULTS: usize = 3;
+const SCROLL_DETAIL: usize = 4;
+const SCROLL_SETTINGS: usize = 5;
+
+/// Plain-text tooltip view.
+struct Tip(SharedString);
+
+impl Render for Tip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .mt(px(8.))
+            .px(px(10.))
+            .py(px(6.))
+            .rounded(px(6.))
+            .bg(c(SURFACE_CONTAINER_HIGHEST))
+            .text_color(c(ON_SURFACE))
+            .text_size(px(13.))
+            .shadow_md()
+            .child(self.0.clone())
+    }
+}
+
+fn tip(text: &'static str) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    move |_, cx| cx.new(|_| Tip(text.into())).into()
 }
 
 struct WebResult {
@@ -98,6 +233,8 @@ pub struct MusicApp {
     shuffle: bool,
     repeat: Repeat,
     volume: f32,
+    /// Smooths wheel-driven volume changes.
+    vol_anim: Spring,
 
     // Motion. Everything is stepped once per displayed frame in `advance`.
     clock: Instant,
@@ -106,6 +243,11 @@ pub struct MusicApp {
     spin: f32,
     morph: Spring,    // 0 = paused shape, 1 = playing shape
     wave_amp: Spring, // wavy progress amplitude
+    levels: VecDeque<f32>, // recent loudness, newest last, sampled at LEVEL_HZ
+    level_acc: f32,
+    level_spring: Spring, // bouncy follower of the normalized level
+    level_floor: f32,
+    level_peak: f32,
     anims: HashMap<String, Spring>,
 
     // Dynamic color: `s` is the live (interpolated) scheme used for all rendering.
@@ -152,12 +294,25 @@ pub struct MusicApp {
     lyr_scroll: ScrollHandle,
     /// Animated scroll offset (y) that keeps the active line in view.
     lyr_follow: Spring,
+    /// Spring effects for words/letters near the sung line, keyed by
+    /// (line, word, letter); letter == usize::MAX is the word itself.
+    lyr_fx: HashMap<(usize, usize, usize), LyricFx>,
+    lyr_fx_track: Option<usize>,
+    /// Smooth scrolling for each list view.
+    songs_scroll: UniformListScrollHandle,
+    scrollers: [SmoothScroll; 6],
+    /// Which album/artist page the detail scroller belongs to.
+    scroll_detail: Option<Detail>,
+    /// OS media controls (MPRIS / Now Playing / SMTC), if available.
+    media: Option<crate::media::Media>,
+    /// Track index last published to the OS media controls.
+    media_track: Option<usize>,
     /// Set when the user scrolls lyrics by hand; auto-follow pauses briefly.
     lyr_user_scroll: Option<Instant>,
     lyr_active: Option<usize>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 enum Detail {
     Album(usize),
     Artist(usize),
@@ -168,6 +323,9 @@ enum LyricsState {
     Found(std::sync::Arc<lyrics::Lyrics>),
     Missing,
 }
+
+const LEVEL_HZ: f32 = 60.0;
+const LEVEL_LEN: usize = 180;
 
 impl MusicApp {
     pub fn new(root: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -196,6 +354,7 @@ impl MusicApp {
 
         let mut anims = HashMap::new();
         anims.insert("nav:Songs".to_string(), Spring::spatial(1.0));
+        let songs_scroll = UniformListScrollHandle::new();
 
         let mut app = Self {
             focus,
@@ -216,12 +375,18 @@ impl MusicApp {
             shuffle: false,
             repeat: Repeat::Off,
             volume: 0.8,
+            vol_anim: Spring::effects(0.8),
             clock: Instant::now(),
             last_frame: Instant::now(),
             was_animating: false,
             spin: 0.0,
             morph: Spring::spatial(0.0),
             wave_amp: Spring::effects(0.0),
+            levels: VecDeque::new(),
+            level_acc: 0.0,
+            level_spring: Spring::bouncy(0.0),
+            level_floor: 0.0,
+            level_peak: 0.05,
             anims,
             s: Scheme::baseline(),
             scheme_from: Scheme::baseline(),
@@ -255,6 +420,20 @@ impl MusicApp {
             show_lyrics: false,
             lyr_scroll: ScrollHandle::new(),
             lyr_follow: Spring::gentle(0.0),
+            lyr_fx: HashMap::new(),
+            lyr_fx_track: None,
+            songs_scroll: songs_scroll.clone(),
+            scrollers: [
+                SmoothScroll::new(songs_scroll.0.borrow().base_handle.clone()),
+                SmoothScroll::new(ScrollHandle::new()),
+                SmoothScroll::new(ScrollHandle::new()),
+                SmoothScroll::new(ScrollHandle::new()),
+                SmoothScroll::new(ScrollHandle::new()),
+                SmoothScroll::new(ScrollHandle::new()),
+            ],
+            scroll_detail: None,
+            media: crate::media::Media::new(crate::media::hwnd(window)),
+            media_track: None,
             lyr_user_scroll: None,
             lyr_active: None,
         };
@@ -322,6 +501,31 @@ impl MusicApp {
         )
     }
 
+    /// Sample the audio level at a fixed rate into a short history the wave reads.
+    fn step_levels(&mut self, dt: f32) {
+        let raw = match (&self.audio, self.playing && self.settings.visualizer) {
+            (Some(a), true) => a.level(),
+            _ => 0.0,
+        };
+        self.level_acc += dt;
+        while self.level_acc >= 1.0 / LEVEL_HZ {
+            self.level_acc -= 1.0 / LEVEL_HZ;
+            // Auto-gain: map loudness between its slow floor and decaying peak so
+            // quiet and loud tracks swing the wave equally, then sharpen contrast.
+            self.level_floor += (raw - self.level_floor) * 0.02;
+            self.level_peak = (self.level_peak * 0.994).max(raw).max(0.05);
+            let lo = self.level_floor * 0.8;
+            let n = ((raw - lo) / (self.level_peak - lo).max(1e-3)).clamp(0.0, 1.0).powf(1.6);
+            // Bouncy spring: kicks overshoot and ring back.
+            self.level_spring.target = if raw > 0.0 { n } else { 0.0 };
+            self.level_spring.step(1.0 / LEVEL_HZ);
+            self.levels.push_back(self.level_spring.value.max(0.0));
+            if self.levels.len() > LEVEL_LEN {
+                self.levels.pop_front();
+            }
+        }
+    }
+
     /// Step every spring by the real time since the last displayed frame and
     /// ask for another vsync-aligned frame while anything is still moving.
     fn advance(&mut self, window: &mut Window) {
@@ -342,10 +546,16 @@ impl MusicApp {
         self.drive("on:shuffle".into(), self.shuffle as u8 as f32, true);
         self.drive("on:lyrics".into(), self.show_lyrics as u8 as f32, true);
         self.drive("on:stream".into(), self.settings.stream as u8 as f32, true);
+        self.drive("on:visualizer".into(), self.settings.visualizer as u8 as f32, true);
+        self.drive("on:motion".into(), self.settings.reduce_motion as u8 as f32, true);
         self.drive("on:dyncolor".into(), self.settings.dynamic_color as u8 as f32, true);
         self.drive("on:search".into(), self.search_focus.is_focused(window) as u8 as f32, true);
         self.drive("on:repeat".into(), (self.repeat != Repeat::Off) as u8 as f32, true);
 
+        let reduce = self.settings.reduce_motion;
+        if reduce {
+            self.morph.snap();
+        }
         self.morph.step(dt);
         self.wave_amp.step(dt);
         self.theme_t.step(dt);
@@ -359,6 +569,9 @@ impl MusicApp {
             }
         }
         self.anims.retain(|key, s| {
+            if reduce {
+                s.snap();
+            }
             s.step(dt);
             let still = !s.settled();
             moving |= still;
@@ -366,11 +579,32 @@ impl MusicApp {
             still || s.value != 0.0 || key.starts_with("nav:")
         });
 
+        if !self.vol_anim.settled() {
+            if reduce {
+                self.vol_anim.snap();
+            }
+            self.vol_anim.step(dt);
+            self.apply_volume(self.vol_anim.value);
+            moving = true;
+        }
+
         moving |= self.follow_lyrics(dt);
+
+        // A different album/artist page starts at the top.
+        let detail = self.detail();
+        if detail != self.scroll_detail {
+            self.scroll_detail = detail;
+            self.scrollers[SCROLL_DETAIL].reset();
+        }
+        let reduce = self.settings.reduce_motion;
+        for sc in &mut self.scrollers {
+            moving |= sc.step(dt, reduce);
+        }
 
         if self.playing {
             self.spin += dt * 0.35;
         }
+        self.step_levels(dt);
 
         let downloading = self.downloads.values().any(|d| matches!(d, Dl::Downloading(_) | Dl::Processing));
         let continuous = self.playing
@@ -714,7 +948,14 @@ impl MusicApp {
         cx.notify();
     }
 
+    /// Set volume immediately (click/drag); also stops any wheel glide.
     fn set_volume(&mut self, v: f32) {
+        self.vol_anim.target = v.clamp(0.0, 1.0);
+        self.vol_anim.snap();
+        self.apply_volume(self.vol_anim.value);
+    }
+
+    fn apply_volume(&mut self, v: f32) {
         self.volume = v.clamp(0.0, 1.0);
         if let Some(a) = &self.audio {
             a.set_volume(self.volume);
@@ -735,6 +976,51 @@ impl MusicApp {
     fn poll_playback(&mut self, cx: &mut Context<Self>) {
         if self.playing && !self.resolving && self.audio.as_ref().is_some_and(|a| a.finished()) {
             self.next(false, cx);
+        }
+        self.sync_media(cx);
+    }
+
+    /// Handle OS media-key / now-playing requests, and keep the OS view of the
+    /// current track and play state up to date.
+    fn sync_media(&mut self, cx: &mut Context<Self>) {
+        use crate::media::Cmd;
+        let Some(cmds) = self.media.as_ref().map(|m| m.poll()) else { return };
+        for cmd in cmds {
+            match cmd {
+                Cmd::Toggle => self.toggle_play(cx),
+                Cmd::Play if !self.playing => self.toggle_play(cx),
+                Cmd::Pause | Cmd::Stop if self.playing => self.toggle_play(cx),
+                Cmd::Next => self.next(true, cx),
+                Cmd::Prev => self.prev(cx),
+                Cmd::SeekTo(p) => {
+                    if let Some(a) = &self.audio {
+                        a.seek(p.min(self.duration()));
+                    }
+                }
+                Cmd::SeekBy(s) => {
+                    let to = (self.position().as_secs_f32() + s).clamp(0.0, self.duration().as_secs_f32());
+                    if let Some(a) = &self.audio {
+                        a.seek(Duration::from_secs_f32(to));
+                    }
+                }
+                Cmd::Volume(v) => self.set_volume(v),
+                _ => {}
+            }
+            cx.notify();
+        }
+
+        let (playing, pos, vol) = (self.playing, self.position(), self.volume);
+        let Some(m) = self.media.as_mut() else { return };
+        if self.current != self.media_track {
+            self.media_track = self.current;
+            match self.current.and_then(|ix| self.tracks.get(ix)) {
+                Some(t) => m.set_track(&t.title, &t.artist, &t.album, t.duration, t.cover.as_deref()),
+                None => m.stop(),
+            }
+            m.set_volume(vol);
+        }
+        if self.current.is_some() {
+            m.set_playback(playing, pos);
         }
     }
 
@@ -770,6 +1056,7 @@ impl MusicApp {
                         .items_center()
                         .justify_center()
                         .cursor_pointer()
+                        .tooltip(tip("Open music folder"))
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.open_folder(cx))),
                     cx,
                 )
@@ -1093,6 +1380,7 @@ impl MusicApp {
             }),
         )
         .flex_1()
+        .track_scroll(self.songs_scroll.clone())
         .into_any_element()
     }
 
@@ -1152,7 +1440,13 @@ impl MusicApp {
                 ),
             );
         }
-        div().id("albums").flex_1().overflow_y_scroll().child(grid).into_any_element()
+        div()
+            .id("albums")
+            .flex_1()
+            .overflow_y_scroll()
+            .track_scroll(&self.scrollers[SCROLL_ALBUMS].handle)
+            .child(grid)
+            .into_any_element()
     }
 
     /// The open album/artist page, if any (and valid for the current view).
@@ -1348,6 +1642,7 @@ impl MusicApp {
             .id("album-detail")
             .flex_1()
             .overflow_y_scroll()
+            .track_scroll(&self.scrollers[SCROLL_DETAIL].handle)
             .child(
                 div().pb(px(20.)).flex().child(
                     self.pill_button("album-back", back_label, Icon::Back, s.secondary_container, s.on_secondary_container, cx)
@@ -1419,7 +1714,13 @@ impl MusicApp {
                 ),
             );
         }
-        div().id("artists").flex_1().overflow_y_scroll().child(list).into_any_element()
+        div()
+            .id("artists")
+            .flex_1()
+            .overflow_y_scroll()
+            .track_scroll(&self.scrollers[SCROLL_ARTISTS].handle)
+            .child(list)
+            .into_any_element()
     }
 
     fn empty_state(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -1474,7 +1775,9 @@ impl MusicApp {
         let frac = self
             .seek_drag
             .unwrap_or(if dur > 0.0 { self.position().as_secs_f32() / dur } else { 0.0 });
-        let amp = self.wave_amp.value * 3.5;
+        let amp = self.wave_amp.value;
+        let viz = self.settings.visualizer;
+        let levels: Vec<f32> = self.levels.iter().copied().collect();
         let phase = self.clock.elapsed().as_secs_f32() * TAU * 0.9;
         let st = self.ix("seek");
         let handle_h = lerp(24.0, 32.0, st.hs);
@@ -1518,20 +1821,33 @@ impl MusicApp {
                     let gap = 6.0;
 
                     // Active: animated sine wave (M3 Expressive wavy indicator).
-                    let wave_end = x_end - gap;
+                    let wave_end = x_end - handle_w / 2.0; // flush against the handle
                     if wave_end > left + 2.0 {
+                        // Loudness history scrolls left from the playhead: new sound appears
+                        // at the head of the wave and drifts back along it.
+                        let amp_at = |x: f32| -> f32 {
+                            if !viz {
+                                return amp * 3.5;
+                            }
+                            let age = (wave_end - x).max(0.0) / 220.0 * LEVEL_HZ;
+                            let i = age as usize;
+                            let f = age - i as f32;
+                            let at = |k: usize| levels.len().checked_sub(1 + k).map_or(0.0, |j| levels[j]);
+                            let env = at(i) * (1.0 - f) + at(i + 1) * f;
+                            amp * (1.5 + 13.0 * env)
+                        };
+                        let y_at = |x: f32| mid + amp_at(x) * ((x - left) / 40.0 * TAU - phase).sin();
                         let mut pb = PathBuilder::stroke(px(4.));
                         let mut x = left + 2.0;
-                        pb.move_to(point(px(x), px(mid + amp * ((x - left) / 40.0 * TAU - phase).sin())));
+                        pb.move_to(point(px(x), px(y_at(x))));
                         while x < wave_end {
                             x = (x + 2.0).min(wave_end);
-                            let y = mid + amp * ((x - left) / 40.0 * TAU - phase).sin();
-                            pb.line_to(point(px(x), px(y)));
+                            pb.line_to(point(px(x), px(y_at(x))));
                         }
                         if let Ok(path) = pb.build() {
                             window.paint_path(path, s.primary);
                         }
-                        paint_circle(window, point(px(left + 2.0), px(mid + amp * (-phase).sin())), 2.0, s.primary);
+                        paint_circle(window, point(px(left + 2.0), px(y_at(left + 2.0))), 2.0, s.primary);
                     }
                     // Inactive track.
                     let start = x_end + gap;
@@ -1602,7 +1918,18 @@ impl MusicApp {
                     }
                 }))
                 .on_mouse_up(MouseButton::Left, cx.listener(|this, _: &MouseUpEvent, _, _| this.vol_drag = false))
-                .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _: &MouseUpEvent, _, _| this.vol_drag = false)),
+                .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _: &MouseUpEvent, _, _| this.vol_drag = false))
+                // Wheel/trackpad: up or right = louder; eased via `vol_anim`.
+                .on_scroll_wheel(cx.listener(|this, e: &ScrollWheelEvent, _, cx| {
+                    let d = e.delta.pixel_delta(px(20.));
+                    let amt = f32::from(d.y) + f32::from(d.x);
+                    if amt != 0.0 {
+                        // ~2% per wheel notch, glided by a spring.
+                        this.vol_anim.target = (this.vol_anim.target + amt * 0.001).clamp(0.0, 1.0);
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                })),
             cx,
         )
         .child(
@@ -1788,6 +2115,7 @@ impl MusicApp {
                     .cursor_pointer(),
                 cx,
             )
+            .tooltip(tip(if id == "prev" { "Previous (←)" } else { "Next (→)" }))
             .child(icon(ic, s.on_secondary_container, 28.))
         };
         let play_w = lerp(80.0, 128.0, m) + 16.0 * sx.p - 8.0 * (sp.p + sn.p);
@@ -1815,6 +2143,7 @@ impl MusicApp {
                         .items_center()
                         .justify_center()
                         .cursor_pointer()
+                        .tooltip(tip(if self.playing { "Pause (Space)" } else { "Play (Space)" }))
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_play(cx))),
                     cx,
                 )
@@ -1844,6 +2173,15 @@ impl MusicApp {
                     .cursor_pointer(),
                 cx,
             )
+            .tooltip(tip(match id {
+                "shuffle" => if self.shuffle { "Shuffle: on" } else { "Shuffle: off" },
+                "repeat" => match self.repeat {
+                    Repeat::Off => "Repeat: off",
+                    Repeat::One => "Repeat: one",
+                    _ => "Repeat: all",
+                },
+                _ => if self.show_lyrics { "Hide lyrics (L)" } else { "Show lyrics (L)" },
+            }))
             .child(icon(
                 if id == "repeat" && self.repeat == Repeat::One { Icon::RepeatOne } else { ic },
                 fg,
@@ -1930,7 +2268,7 @@ impl MusicApp {
                     ),
             )
             .when_some(self.status.clone(), |d, msg| {
-                d.child(div().text_size(px(12.)).text_color(s.tertiary).child(msg))
+                d.child(div().text_size(px(14.)).text_color(s.tertiary).child(msg))
             })
     }
 }
@@ -2567,7 +2905,13 @@ impl MusicApp {
                     .child(self.result_action(i, &r.hit.id, t, cx)),
                 );
             }
-            div().id("results").flex_1().overflow_y_scroll().child(list).into_any_element()
+            div()
+                .id("results")
+                .flex_1()
+                .overflow_y_scroll()
+                .track_scroll(&self.scrollers[SCROLL_RESULTS].handle)
+                .child(list)
+                .into_any_element()
         };
 
         div()
@@ -2629,6 +2973,16 @@ impl MusicApp {
 impl MusicApp {
     fn toggle_stream_setting(&mut self, cx: &mut Context<Self>) {
         self.settings.stream = !self.settings.stream;
+        self.save_settings(cx);
+    }
+
+    fn toggle_visualizer(&mut self, cx: &mut Context<Self>) {
+        self.settings.visualizer = !self.settings.visualizer;
+        self.save_settings(cx);
+    }
+
+    fn toggle_reduce_motion(&mut self, cx: &mut Context<Self>) {
+        self.settings.reduce_motion = !self.settings.reduce_motion;
         self.save_settings(cx);
     }
 
@@ -2752,6 +3106,8 @@ impl MusicApp {
     fn settings_view(&self, cx: &mut Context<Self>) -> AnyElement {
         let stream = self.ix("set-stream");
         let color = self.ix("set-color");
+        let viz = self.ix("set-viz");
+        let motion = self.ix("set-motion");
         let tool_line = |name: &str| match ytdlp::tool(name) {
             Some(p) => format!("Found at {}", p.display()),
             None => format!("Not found — install with `brew install {name}`"),
@@ -2773,6 +3129,24 @@ impl MusicApp {
             .into_any_element(),
         ];
         let appearance = vec![
+            self.settings_item(
+                "set-viz",
+                "Music visualizer",
+                "Make the wave on the progress bar react to the music.".into(),
+                self.switch(self.anim("on:visualizer"), viz.h, viz.p).into_any_element(),
+                cx,
+            )
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_visualizer(cx)))
+            .into_any_element(),
+            self.settings_item(
+                "set-motion",
+                "Reduce motion",
+                "Skip bouncy shape morphs and animated scrolling.".into(),
+                self.switch(self.anim("on:motion"), motion.h, motion.p).into_any_element(),
+                cx,
+            )
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_reduce_motion(cx)))
+            .into_any_element(),
             self.settings_item(
                 "set-color",
                 "Dynamic color",
@@ -2815,6 +3189,7 @@ impl MusicApp {
             .id("settings")
             .flex_1()
             .overflow_y_scroll()
+            .track_scroll(&self.scrollers[SCROLL_SETTINGS].handle)
             .child(
                 div()
                     .max_w(px(760.))
@@ -2939,6 +3314,10 @@ impl MusicApp {
         if !self.show_lyrics {
             return false;
         }
+        let fx_moving = match &*l {
+            lyrics::Lyrics::Synced(lines) => self.step_lyric_fx(lines, active, dt),
+            _ => false,
+        };
         if let Some(t) = self.lyr_user_scroll {
             if t.elapsed() < Duration::from_millis(3500) {
                 return false;
@@ -2955,9 +3334,45 @@ impl MusicApp {
         let target = -(rel_top + f32::from(item.size.height) / 2.0 - f32::from(view.size.height) * 0.4);
         let max = f32::from(self.lyr_scroll.max_offset().height);
         self.lyr_follow.target = target.clamp(-max, 0.0);
+        if self.settings.reduce_motion {
+            self.lyr_follow.snap();
+        }
         self.lyr_follow.step(dt);
         self.lyr_scroll.set_offset(point(px(0.), px(self.lyr_follow.value)));
-        !self.lyr_follow.settled()
+        !self.lyr_follow.settled() || fx_moving
+    }
+
+    /// Drive the word/letter springs for the lines around the sung one.
+    fn step_lyric_fx(&mut self, lines: &[lyrics::Line], active: Option<usize>, dt: f32) -> bool {
+        if self.lyr_fx_track != self.current {
+            self.lyr_fx.clear();
+            self.lyr_fx_track = self.current;
+        }
+        let Some(act) = active else {
+            self.lyr_fx.clear();
+            return false;
+        };
+        let pos = self.position().as_secs_f32() + 0.1;
+        let reduce = self.settings.reduce_motion;
+        let mut moving = false;
+        let lo = act.saturating_sub(1);
+        let hi = (act + 1).min(lines.len().saturating_sub(1));
+        self.lyr_fx.retain(|k, _| (lo..=hi).contains(&k.0));
+        for (i, line) in lines.iter().enumerate().take(hi + 1).skip(lo) {
+            for (j, w) in line.words.iter().enumerate() {
+                let goals = word_goals(w.progress(pos));
+                let fx = self.lyr_fx.entry((i, j, usize::MAX)).or_insert_with(|| LyricFx::new(false, goals.0, goals.1, 0.0));
+                moving |= fx.drive(goals, dt, reduce);
+                if w.end - w.start >= LETTER_SPLIT {
+                    for c in 0..w.text.chars().count() {
+                        let goals = letter_goals(w, c, pos);
+                        let fx = self.lyr_fx.entry((i, j, c)).or_insert_with(|| LyricFx::new(true, goals.0, goals.1, 0.0));
+                        moving |= fx.drive(goals, dt, reduce);
+                    }
+                }
+            }
+        }
+        moving
     }
 
     fn lyrics_view(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -2989,42 +3404,205 @@ impl MusicApp {
                             this.lyr_user_scroll = Some(Instant::now());
                         }))
                         .child(div().h(px(120.)));
+                    // Slight lead so words light as they're heard, not after.
+                    let pos = self.position().as_secs_f32() + 0.1;
+                    let lift = if self.settings.reduce_motion { 0.0 } else { 4.0 };
+                    let sung = s.on_surface;
+                    let unsung = s.on_surface.opacity(0.32);
                     for (i, line) in lines.iter().enumerate() {
                         let a = self.anim(&format!("lyr:{i}"));
-                        let past = active.is_some_and(|x| i < x);
-                        let dim = s.on_surface_variant.opacity(if past { 0.35 } else { 0.55 });
+                        // Lines fade with distance from the sung line (stand-in for blur).
+                        let dist = active.map_or(i + 1, |x| i.abs_diff(x)).max(1);
+                        let far = match dist { 1 => 0.45, 2 => 0.32, 3 => 0.22, _ => 0.14 };
                         let key = format!("lyl-{i}");
                         let st = self.ix(&key);
                         let time = line.time;
-                        let text = if line.text.trim().is_empty() { "• • •".to_string() } else { line.text.clone() };
-                        list = list.child(
-                            self.interactive(
-                                key,
-                                div()
-                                    .id(("lyl", i))
-                                    .w_full()
-                                    .py(px(10.))
-                                    // Active line nudges right with a springy settle.
-                                    .pl(px(12.0 + 10.0 * a))
-                                    .pr(px(12.))
-                                    .rounded(px(lerp(16.0, 24.0, st.hs)))
-                                    .bg(s.on_surface.opacity(0.06 * st.h + 0.08 * st.p))
-                                    .text_size(px(30.))
-                                    .line_height(px(40.))
-                                    .font_weight(FontWeight::EXTRA_BOLD)
-                                    .text_color(mix(dim, s.primary, a))
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                        if let Some(a) = &this.audio {
-                                            a.seek(Duration::from_secs_f32(time));
+                        let mut row = div()
+                            .id(("lyl", i))
+                            .w_full()
+                            .px(px(12.))
+                            .rounded(px(lerp(16.0, 24.0, st.hs)))
+                            .bg(s.on_surface.opacity(0.06 * st.h + 0.08 * st.p))
+                            .text_size(px(30.))
+                            .line_height(px(40.))
+                            .font_weight(FontWeight::EXTRA_BOLD)
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                if let Some(a) = &this.audio {
+                                    a.seek(Duration::from_secs_f32(time));
+                                }
+                                this.lyr_user_scroll = None;
+                                cx.notify();
+                            }));
+                        if line.is_interlude() {
+                            // Instrumental break: three dots fill in turn and breathe; collapses when inactive.
+                            let p = ((pos - line.time) / (line.end - line.time).max(0.1)).clamp(0.0, 1.0);
+                            let breathe = if lift > 0.0 { 1.0 + 0.12 * (t * 3.0).sin() } else { 1.0 };
+                            row = row.h(px(56.0 * a)).py(px(8.0 * a)).flex().items_center().gap(px(10.)).children((0..3).map(|k| {
+                                let f = (p * 3.0 - k as f32).clamp(0.0, 1.0);
+                                let d = 14.0 * a * breathe;
+                                div().size(px(d)).rounded_full().bg(mix(unsung, sung, f).opacity(a))
+                            }));
+                        } else if a > 0.01 {
+                            // Sung line, Spicy-style: each word (and, for held words, each
+                            // letter) has scale/lift/glow springs chasing curves keyed to how
+                            // far through it the singer is; characters fill as syllables sweep.
+                            let line_unsung = mix(s.on_surface.opacity(far), unsung, a);
+                            let glow_c = s.on_surface;
+                            // Lift is exaggerated vs. Spicy's ems so it reads at this size.
+                            let gain = if lift > 0.0 { LYRIC_PX * 4.0 } else { 0.0 };
+                            row = row.py(px(10.)).flex().flex_wrap().items_center().children(line.words.iter().enumerate().map(|(j, w)| {
+                                let p = w.progress(pos);
+                                let rest = word_goals(p);
+                                let (ws, wl, wg) = self
+                                    .lyr_fx
+                                    .get(&(i, j, usize::MAX))
+                                    .map_or((rest.0, rest.1, 0.0), |f| (f.scale.p, f.lift.p, f.glow.p));
+                                let split = w.end - w.start >= LETTER_SPLIT;
+                                // Effects fade with the line so it settles smoothly when it ends.
+                                let ws = 1.0 + (ws - 1.0) * a;
+                                let wl = wl * gain;
+                                let wg = (wg * a).clamp(0.0, 1.0);
+                                // Per character: fill colour and (held words) letter springs.
+                                let chars: Vec<(Hsla, f32, f32, f32)> = (0..w.text.chars().count())
+                                    .map(|c| {
+                                        let color = mix(line_unsung, sung, w.char_fill(pos, c) * a);
+                                        if !split {
+                                            return (color, 1.0, 0.0, wg);
                                         }
-                                        this.lyr_user_scroll = None;
-                                        cx.notify();
-                                    })),
-                                cx,
-                            )
-                            .child(text),
-                        );
+                                        let r = letter_goals(w, c, pos);
+                                        let (ls, ll, lg) = self
+                                            .lyr_fx
+                                            .get(&(i, j, c))
+                                            .map_or((r.0, r.1, 0.0), |f| (f.scale.p, f.lift.p, f.glow.p));
+                                        (color, 1.0 + (ls - 1.0) * a, ll * gain, (lg * a).clamp(0.0, 1.0))
+                                    })
+                                    .collect();
+                                let next_join = line.words.get(j + 1).is_some_and(|n| n.join);
+                                let text = SharedString::from(w.text.clone());
+                                let glyphs = text.clone();
+                                let word = div()
+                                    .relative()
+                                    .mr(px(if next_join { 0. } else { 10. }))
+                                    .rounded_full()
+                                    .text_size(px(LYRIC_PX))
+                                    .line_height(px(40.))
+                                    .whitespace_nowrap();
+                                // Whole-word bloom: a real (Gaussian) blur, pill-shaped behind the word.
+                                let word = if !split && wg > 0.01 {
+                                    word.shadow(vec![BoxShadow {
+                                        color: glow_c.opacity(0.16 * wg),
+                                        offset: point(px(0.), px(wl)),
+                                        blur_radius: px(16. + 6. * wg),
+                                        spread_radius: px(-9.),
+                                    }])
+                                } else {
+                                    word
+                                };
+                                // The invisible text holds the layout; the canvas repaints the
+                                // word glyph by glyph through GPU transforms (patched gpui):
+                                // the whole word zooms about its centre, and held words' letters
+                                // swell about their own centres, pushing apart by real advances.
+                                word.child(div().text_color(gpui::transparent_black()).child(text)).child(
+                                    canvas(
+                                        |_, _, _| (),
+                                        move |b, _, window, _| {
+                                            let font = window.text_style().font();
+                                            let run = TextRun {
+                                                len: glyphs.len(),
+                                                font,
+                                                color: sung,
+                                                background_color: None,
+                                                underline: None,
+                                                strikethrough: None,
+                                            };
+                                            let line = window.text_system().shape_line(glyphs.clone(), px(LYRIC_PX), &[run], None);
+                                            let sf = window.scale_factor();
+                                            let baseline = b.origin.y + (px(40.) - line.ascent - line.descent) / 2. + line.ascent;
+                                            // (font, glyph, x, char index, emoji) in visual order.
+                                            let mut gl: Vec<_> = line
+                                                .runs
+                                                .iter()
+                                                .flat_map(|r| r.glyphs.iter().map(move |g| (r.font_id, g)))
+                                                .map(|(f, g)| {
+                                                    let c = glyphs[..g.index.min(glyphs.len())].chars().count();
+                                                    (f, g.id, f32::from(g.position.x), c, g.is_emoji)
+                                                })
+                                                .collect();
+                                            gl.sort_by(|a, b| a.2.total_cmp(&b.2));
+                                            let width = f32::from(line.width);
+                                            let adv: Vec<f32> =
+                                                (0..gl.len()).map(|k| gl.get(k + 1).map_or(width, |n| n.2) - gl[k].2).collect();
+                                            let grow: Vec<f32> =
+                                                gl.iter().zip(&adv).map(|(g, a)| a * (chars.get(g.3).map_or(1.0, |c| c.1) - 1.0)).collect();
+                                            let total: f32 = grow.iter().sum();
+                                            let dev = |p: Point<Pixels>| p.scale(sf);
+                                            let wc = b.center();
+                                            let word_m = TransformationMatrix::unit()
+                                                .translate(dev(point(wc.x, wc.y + px(wl))))
+                                                .scale(size(ws, ws))
+                                                .translate(dev(point(-wc.x, -wc.y)));
+                                            let mut before = 0.0;
+                                            for (k, &(font_id, id, x, c, emoji)) in gl.iter().enumerate() {
+                                                let origin = point(b.origin.x + px(x), baseline);
+                                                if emoji {
+                                                    let _ = window.paint_emoji(origin, font_id, id, px(LYRIC_PX));
+                                                    continue;
+                                                }
+                                                let (color, ls, ll, g) = chars.get(c).copied().unwrap_or((sung, 1.0, 0.0, 0.0));
+                                                let shift = before + grow[k] / 2.0 - total / 2.0;
+                                                before += grow[k];
+                                                let gc = point(b.origin.x + px(x + adv[k] / 2.0), wc.y);
+                                                let m = word_m.compose(
+                                                    TransformationMatrix::unit()
+                                                        .translate(dev(point(gc.x + px(shift), gc.y + px(ll))))
+                                                        .scale(size(ls, ls))
+                                                        .translate(dev(point(-gc.x, -gc.y))),
+                                                );
+                                                if split && g > 0.01 {
+                                                    // Per-letter bloom (Gaussian) at the letter's transformed centre.
+                                                    let dc = m.apply(point(px(f32::from(gc.x) * sf), px(f32::from(gc.y) * sf)));
+                                                    let c2 = point(px(f32::from(dc.x) / sf), px(f32::from(dc.y) / sf));
+                                                    let (gw, gh) = (adv[k] * ls * ws * 0.7, LYRIC_PX * ls * ws * 0.6);
+                                                    window.paint_shadows(
+                                                        Bounds::new(point(c2.x - px(gw / 2.), c2.y - px(gh / 2.)), size(px(gw), px(gh))),
+                                                        Corners::all(px(gh / 2.)),
+                                                        &[BoxShadow {
+                                                            color: glow_c.opacity(0.32 * g),
+                                                            offset: point(px(0.), px(0.)),
+                                                            blur_radius: px(8. + 10. * g),
+                                                            spread_radius: px(0.),
+                                                        }],
+                                                    );
+                                                }
+                                                window.with_glyph_transform(m, |window| {
+                                                    if g > 0.02 {
+                                                        // Tight halo: copies within ~1px read as bloom, not clones.
+                                                        for n in 0..8 {
+                                                            let ang = n as f32 * TAU / 8.0;
+                                                            let o = point(px(1.1 * ang.cos()), px(1.1 * ang.sin()));
+                                                            let _ = window.paint_glyph(origin + o, font_id, id, px(LYRIC_PX), glow_c.opacity(0.07 * g));
+                                                        }
+                                                    }
+                                                    let _ = window.paint_glyph(origin, font_id, id, px(LYRIC_PX), color);
+                                                });
+                                            }
+                                        },
+                                    )
+                                    .absolute()
+                                    .top_0()
+                                    .left_0()
+                                    .size_full(),
+                                )
+                            }));
+                        } else {
+                            row = row
+                                .py(px(10.))
+                                .text_size(px(LYRIC_PX))
+                                .text_color(s.on_surface.opacity(far))
+                                .child(line.text.clone());
+                        }
+                        list = list.child(self.interactive(key, row, cx));
                     }
                     list.child(div().h(px(360.))).into_any_element()
                 }

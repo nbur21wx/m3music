@@ -3,6 +3,7 @@ mod audio;
 mod dyncolor;
 mod library;
 mod lyrics;
+mod media;
 mod settings;
 mod shapes;
 mod stream;

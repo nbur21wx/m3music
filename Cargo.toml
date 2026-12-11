@@ -12,7 +12,11 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png",
 lofty = "0.25.5"
 rodio = "0.23.0"
 serde_json = "1.0.154"
+souvlaki = { version = "0.9.3", default-features = false, features = ["use_zbus"] }
 walkdir = "2.5.1"
+
+[target.'cfg(windows)'.dependencies]
+raw-window-handle = "0.6"
 
 # GPUI/lyon/symphonia are very slow unoptimized; optimize deps even in dev builds
 # so `cargo run` animates smoothly.
@@ -25,3 +29,5 @@ opt-level = 3
 # xattr 0.2.3 fails to build on Linux with recent libc (ENOATTR); patched to use ENODATA.
 [patch.crates-io]
 xattr = { path = "vendor/xattr" }
+# gpui patched to add Window::with_glyph_transform (GPU-scaled text for lyrics).
+gpui = { path = "vendor/gpui" }

@@ -1,4 +1,6 @@
 //! Material 3 dark color scheme (baseline-violet seed) plus motion helpers.
+use std::f32::consts::TAU;
+
 use gpui::{Hsla, rgb};
 
 pub fn c(hex: u32) -> Hsla {
@@ -61,6 +63,16 @@ impl Spring {
         Self { value: v, velocity: 0.0, target: v, stiffness: 1600.0, damping: 80.0 }
     }
 
+    /// Very underdamped (ratio ~0.3): overshoots and rings, for audio-reactive motion.
+    pub fn bouncy(v: f32) -> Self {
+        Self { value: v, velocity: 0.0, target: v, stiffness: 600.0, damping: 15.0 }
+    }
+
+    /// Critically damped, ~0.25s: smooths wheel scrolling in lists.
+    pub fn scroll(v: f32) -> Self {
+        Self { value: v, velocity: 0.0, target: v, stiffness: 380.0, damping: 39.0 }
+    }
+
     /// Soft spring for scrolling (barely underdamped).
     pub fn gentle(v: f32) -> Self {
         Self { value: v, velocity: 0.0, target: v, stiffness: 140.0, damping: 21.0 }
@@ -89,6 +101,12 @@ impl Spring {
         }
     }
 
+    /// Jump straight to the target (used when reduced motion is on).
+    pub fn snap(&mut self) {
+        self.value = self.target;
+        self.velocity = 0.0;
+    }
+
     pub fn settled(&self) -> bool {
         (self.target - self.value).abs() < 0.0005 && self.velocity.abs() < 0.0005
     }
@@ -112,4 +130,63 @@ pub fn mix(a: Hsla, b: Hsla, t: f32) -> Hsla {
     let (a, b) = (a.to_rgb(), b.to_rgb());
     gpui::Rgba { r: lerp(a.r, b.r, t), g: lerp(a.g, b.g, t), b: lerp(a.b, b.b, t), a: lerp(a.a, b.a, t) }
         .into()
+}
+
+/// Frequency/damping spring with an exact closed-form step (the `spr` model:
+/// frequency in Hz, damping ratio < 1 underdamped, 1 critical). Used for the
+/// lyrics word/letter effects, where goals move every frame.
+#[derive(Clone, Copy)]
+pub struct Spr {
+    pub p: f32,
+    v: f32,
+    pub g: f32,
+    f: f32,
+    d: f32,
+}
+
+impl Spr {
+    pub fn new(p: f32, hz: f32, damping: f32) -> Self {
+        Self { p, v: 0.0, g: p, f: hz, d: damping }
+    }
+
+    pub fn snap(&mut self) {
+        self.p = self.g;
+        self.v = 0.0;
+    }
+
+    pub fn step(&mut self, dt: f32) -> f32 {
+        let (d, f, o) = (self.d, self.f * TAU, self.p - self.g);
+        if d >= 1.0 {
+            let q = (-f * dt).exp();
+            let w = dt * q;
+            self.p = o * (q + w * f) + self.v * w + self.g;
+            self.v = self.v * (q - w * f) - o * (w * f * f);
+        } else {
+            let q = (-d * f * dt).exp();
+            let c = (1.0 - d * d).sqrt();
+            let (j, i) = (dt * f * c).sin_cos();
+            let z = j / c;
+            let y = j / (f * c);
+            self.p = (o * (i + z * d) + self.v * y) * q + self.g;
+            self.v = (self.v * (i - z * d) - o * (z * f)) * q;
+        }
+        self.p
+    }
+
+    pub fn settled(&self) -> bool {
+        self.v * self.v < 1e-4 && (self.p - self.g).powi(2) < 1e-6
+    }
+}
+
+/// Smooth curve through `(time, value)` keys (eased between keys), for 0..1 progress.
+pub fn curve(keys: &[(f32, f32)], t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    for w in keys.windows(2) {
+        let ((t0, v0), (t1, v1)) = (w[0], w[1]);
+        if t <= t1 {
+            let x = ((t - t0) / (t1 - t0).max(1e-6)).clamp(0.0, 1.0);
+            return lerp(v0, v1, x * x * (3.0 - 2.0 * x));
+        }
+    }
+    keys.last().map_or(0.0, |k| k.1)
 }
